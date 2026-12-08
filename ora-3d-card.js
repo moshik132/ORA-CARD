@@ -1,5 +1,5 @@
 /* ORA 3D Card - Lovelace card for GWM ORA vehicles (integration: moryoav/ha-gwm-ev) */
-const CARD_VERSION = "0.2.0";
+const CARD_VERSION = "0.3.0";
 
 const COLORS = {
   green: ["#b9dccb", "#7fb49d", "#4d7f6c"],
@@ -37,6 +37,7 @@ const I18N = {
     command: "סטטוס פקודה אחרונה", no_location: "אין עדיין מיקום מהרכב", open_maps: "פתח ב־Google Maps",
     no_actions: "אין פעולות זמינות. יש להפעיל פקודות מרחוק באינטגרציית GWM.",
     read_only: "פקודות מרחוק לא זמינות כרגע. ניתן להפעיל אותן בהגדרות אינטגרציית GWM (נדרש קוד אבטחה של הרכב).",
+    cmd_sending: "שולח לרכב", cmd_waiting: "ממתין לרכב", cmd_done: "בוצע", cmd_failed: "נכשל", cmd_timeout: "לא התקבלה תשובה מהרכב", cmd_busy: "המתן לסיום הפקודה הקודמת", cmd_maybe: "ייתכן שהרכב יבצע בכל זאת. המתן כ-3 דקות לפני ניסיון נוסף.", cmd_slow: "פקודות לרכב לוקחות עד 3 דקות",
     external: "פעולות נוספות", sent: "הפקודה נשלחה", failed: "הפעולה נכשלה", not_found: "לא נמצאו ישויות עבור הקידומת",
   },
   en: {
@@ -54,6 +55,7 @@ const I18N = {
     command: "Last command status", no_location: "The vehicle has not reported a location yet", open_maps: "Open in Google Maps",
     no_actions: "No actions available. Enable remote commands in the GWM integration.",
     read_only: "Remote commands are unavailable. Enable them in the GWM integration options (vehicle security PIN required).",
+    cmd_sending: "Sending to vehicle", cmd_waiting: "Waiting for vehicle", cmd_done: "Done", cmd_failed: "Failed", cmd_timeout: "No answer from the vehicle", cmd_busy: "Wait for the previous command to finish", cmd_maybe: "The vehicle may still carry it out. Wait about 3 minutes before trying again.", cmd_slow: "Vehicle commands can take up to 3 minutes",
     external: "More actions", sent: "Command sent", failed: "Action failed", not_found: "No entities found for prefix",
   },
 };
@@ -163,6 +165,12 @@ const STYLE = `
   .keys{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px;direction:ltr}
   .keys .btn{font-size:19px;justify-content:center}
   .dots{font-size:28px;letter-spacing:6px;min-height:36px;direction:ltr}
+  .cmd{margin-top:10px;border-radius:16px;border:1px solid #6bb8ee66;background:#123050aa;padding:9px 14px;display:flex;align-items:center;gap:10px;font-size:13px;font-weight:700}
+  .cmd ha-icon{flex:none}.cmd .grow{flex:1;min-width:0}.cmd small{display:block;font-weight:500;opacity:.8;margin-top:2px}
+  .cmd .time{direction:ltr;font-variant-numeric:tabular-nums;opacity:.85}
+  .cmd.run ha-icon{animation:spin 1.6s linear infinite}
+  .cmd.done{border-color:#7fe3a666;background:#1d5a3a55}.cmd.fail{border-color:#ff6b6b66;background:#5a1d2455}
+  @keyframes spin{to{transform:rotate(360deg)}}
   .toast{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);background:#0c121cf2;border:1px solid #ffffff33;border-radius:999px;padding:9px 18px;font-size:13px;z-index:6;white-space:nowrap}
 `;
 
@@ -206,6 +214,59 @@ class Ora3DCard extends HTMLElement {
   }
 
   getCardSize() { return 10; }
+
+  disconnectedCallback() { clearInterval(this._ticker); this._ticker = null; }
+
+  _isCar(entityId) {
+    return String(entityId).split(".")[1]?.startsWith(`${this._config.entity_prefix}_`);
+  }
+
+  /* Combines the local "just pressed" state with the integration's command-status sensor. */
+  _cmd() {
+    const s = this._state("command");
+    const text = s?.state || "";
+    const changed = s ? Date.parse(s.last_changed) : 0;
+    const now = Date.now();
+    const waiting = /waiting for vehicle result/i.test(text);
+    const m = text.match(/^(.*?):\s*(completed|failed|timed out)\b\s*(?:-\s*(.*?))?\s*(?:\[(\w+)\])?$/i);
+    if (this._busy) {
+      const fresh = changed >= this._busy.since - 1500;
+      if (fresh && m) this._busy = null;
+      else if (now - this._busy.since > 210000) this._busy = null;
+      else return { phase: "run", label: this._busy.label, key: fresh && waiting ? "cmd_waiting" : "cmd_sending", since: this._busy.since };
+    }
+    if (waiting && now - changed < 210000) return { phase: "run", label: text.split(":")[0], key: "cmd_waiting", since: changed };
+    if (m && now - changed < 90000) {
+      const kind = m[2].toLowerCase();
+      if (kind === "completed") return { phase: "done", label: m[1], key: "cmd_done" };
+      return { phase: "fail", label: m[1], key: kind === "failed" ? "cmd_failed" : "cmd_timeout", detail: m[3], code: m[4] };
+    }
+    return null;
+  }
+
+  _busyNow() { return this._cmd()?.phase === "run"; }
+
+  _cmdHtml(c) {
+    if (!c) return "";
+    const icon = c.phase === "run" ? "mdi:loading" : c.phase === "done" ? "mdi:check-circle" : "mdi:alert-circle";
+    const secs = c.since ? Math.max(0, Math.floor((Date.now() - c.since) / 1000)) : null;
+    const time = secs === null ? "" : `<span class="time">${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}</span>`;
+    const sub = c.phase === "run" ? this._t("cmd_slow")
+      : c.phase === "fail" ? `${c.code ? `[${esc(c.code)}] ` : ""}${this._t("cmd_maybe")}` : "";
+    return `<div class="cmd ${c.phase}" data-info="${esc(this._id("command"))}"><ha-icon icon="${icon}"></ha-icon>
+      <div class="grow">${this._t(c.key)}: <bdi>${esc(c.label)}</bdi>${sub ? `<small>${sub}</small>` : ""}</div>${time}</div>`;
+  }
+
+  _syncTicker(c) {
+    if (c && !this._ticker) {
+      this._ticker = setInterval(() => {
+        const now = this._cmd();
+        const el = this.shadowRoot?.querySelector(".cmd");
+        if (!now || !el || now.phase !== this._cmdPhase) return this._render();
+        el.outerHTML = this._cmdHtml(now);
+      }, 1000);
+    } else if (!c && this._ticker) { clearInterval(this._ticker); this._ticker = null; }
+  }
 
   _order() {
     const known = TABS.map((t) => t[0]);
@@ -291,7 +352,7 @@ class Ora3DCard extends HTMLElement {
 
   _button(entityId, label, icon, { confirm = true, on = false } = {}) {
     const s = this._hass?.states[entityId];
-    const disabled = !s || s.state === "unavailable";
+    const disabled = !s || s.state === "unavailable" || (this._isCar(entityId) && this._busyNow());
     return `<button class="btn ${on ? "on" : ""}" data-run="${esc(entityId)}" data-confirm="${confirm ? 1 : 0}" data-label="${esc(label)}" ${disabled ? "disabled" : ""}><ha-icon icon="${esc(icon)}"></ha-icon>${esc(label)}</button>`;
   }
 
@@ -326,9 +387,9 @@ class Ora3DCard extends HTMLElement {
     const circ = this._bool("circulation", "active", "inactive");
     return `
       <div class="temp">
-        <button class="btn" data-temp="-1" ${ready ? "" : "disabled"}>−</button>
+        <button class="btn" data-temp="-1" ${ready && !this._busyNow() ? "" : "disabled"}>−</button>
         <b>${ready && target != null ? `${esc(target)}°` : "—"}</b>
-        <button class="btn" data-temp="1" ${ready ? "" : "disabled"}>+</button>
+        <button class="btn" data-temp="1" ${ready && !this._busyNow() ? "" : "disabled"}>+</button>
       </div>
       <div class="grid">
         ${this._tile(this._t("ac"), esc(ac.text), "ac_active", running ? "good" : "")}
@@ -463,6 +524,8 @@ class Ora3DCard extends HTMLElement {
     const soc = num(this._state("soc"));
     const locked = this._locked();
     const alerts = this._alerts();
+    const cmd = this._cmd();
+    this._cmdPhase = cmd?.phase;
     const missing = this._hass && !Object.keys(ENTITIES).some((k) => this._state(k));
     const panels = {
       summary: () => this._panelSummary(), climate: () => this._panelClimate(), vehicle: () => this._panelVehicle(),
@@ -480,12 +543,14 @@ class Ora3DCard extends HTMLElement {
       ${missing ? `<div class="alert">⚠ ${this._t("not_found")}: <bdi>${esc(c.entity_prefix)}</bdi></div>`
         : alerts.length ? `<div class="alert"><span>⚠ ${this._t("alert")}</span><span>${esc(alerts[0])}${alerts.length > 1 ? ` (+${alerts.length - 1})` : ""}</span></div>`
         : this._hass ? `<div class="alert ok"><span>✓ ${this._t("all_ok")}</span></div>` : ""}
+      ${this._cmdHtml(cmd)}
       <div class="tabs">${this._order().map((key) => `<button class="tab ${key === this._tab ? "on" : ""}" data-tab="${key}"><ha-icon icon="${TABS.find((t) => t[0] === key)[1]}"></ha-icon><span>${this._t(key)}</span></button>`).join("")}</div>
       <div class="panel"><h3>${this._t(this._tab)}</h3>${panels[this._tab]()}</div>
       ${this._dialogHtml()}
       ${this._toastText ? `<div class="toast">${esc(this._toastText)}</div>` : ""}
     </ha-card>`;
     if (this._tab === "location") this._mountMap();
+    this._syncTicker(cmd);
   }
 
   _onClick(event) {
@@ -498,16 +563,17 @@ class Ora3DCard extends HTMLElement {
     } else if (d.close !== undefined) this._dialog = null;
     else if (d.external !== undefined) this._dialog = { type: "external" };
     else if (d.yes !== undefined) {
-      const { entityId } = this._dialog;
+      const { entityId, label } = this._dialog;
       this._dialog = null;
-      this._run(entityId);
+      this._run(entityId, label);
     } else if (d.key !== undefined) this._pinKey(d.key);
     else if (d.run) {
       if (d.confirm === "1") this._ask(d.run, d.label);
-      else { this._dialog = null; this._run(d.run); }
+      else { this._dialog = null; this._run(d.run, d.label); }
     } else if (d.lock !== undefined) {
       const lock = this._state("lock");
-      if (lock && lock.state !== "unavailable") this._ask(this._id("lock"), this._t(this._locked() === false ? "lock" : "unlock"));
+      if (lock && lock.state !== "unavailable" && this._busyNow()) this._toast(this._t("cmd_busy"));
+      else if (lock && lock.state !== "unavailable") this._ask(this._id("lock"), this._t(this._locked() === false ? "lock" : "unlock"));
       else this._moreInfo(this._id("lock_open"));
     } else if (d.temp) this._changeTemp(Number(d.temp));
     else if (d.info) this._moreInfo(d.info);
@@ -531,7 +597,7 @@ class Ora3DCard extends HTMLElement {
     else if (key === "enter") {
       if (d.value === String(this._config.unlock_pin_code)) {
         this._dialog = null;
-        this._run(d.entityId);
+        this._run(d.entityId, this._t("unlock"));
       } else { d.value = ""; d.error = true; }
     } else if (d.value.length < 8) d.value += key;
   }
@@ -547,20 +613,28 @@ class Ora3DCard extends HTMLElement {
     return null;
   }
 
-  async _call(domain, service, data) {
+  async _call(domain, service, data, label) {
+    const car = this._isCar(data.entity_id);
+    if (car && this._busyNow()) return this._toast(this._t("cmd_busy"));
+    if (car) {
+      const st = this._hass.states[data.entity_id];
+      this._busy = { label: label || (st ? this._name(st) : data.entity_id), since: Date.now() };
+      this._render();
+    }
     try {
       await this._hass.callService(domain, service, data);
-      this._toast(this._t("sent"));
+      if (!car) this._toast(this._t("sent"));
     } catch (error) {
+      if (car) this._busy = null;
       this._toast(`${this._t("failed")}: ${String(error?.message || "").slice(0, 60)}`);
     }
   }
 
-  _run(entityId) {
+  _run(entityId, label) {
     if (!this._hass) return;
     const service = this._serviceFor(entityId);
     if (!service) return this._moreInfo(entityId);
-    return this._call(service[0], service[1], { entity_id: entityId, ...(service[2] || {}) });
+    return this._call(service[0], service[1], { entity_id: entityId, ...(service[2] || {}) }, label);
   }
 
   _changeTemp(step) {
@@ -575,7 +649,7 @@ class Ora3DCard extends HTMLElement {
     this._tempTimer = setTimeout(() => {
       const temperature = this._pendingTemp;
       this._pendingTemp = null;
-      this._call("climate", "set_temperature", { entity_id: this._id("climate"), temperature });
+      this._call("climate", "set_temperature", { entity_id: this._id("climate"), temperature }, `${this._t("target")} ${temperature}°`);
     }, 1500);
   }
 
